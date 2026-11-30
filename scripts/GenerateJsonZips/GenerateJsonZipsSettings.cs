@@ -17,5 +17,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
         public string? CrxDll { get; set; }
         public int MaxParallelProcesses { get; set; } = 4;
         public bool VerboseLogging { get; set; }
+        // Skip AutoCAD for Drawing File Validations + Pre-Scrutiny passes and
+        // write a fixed "no failures" JSON for every drawing instead
+        public bool MockValidations { get; set; }
     }
 }

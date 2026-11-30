@@ -16,6 +16,10 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
         private const string PreScrutinyCommand = "RunPreScrutinyOnlyValidationsBatch";
         private const string ScrutinyReportsCommand = "GenerateScrutinyReportBatch";
 
+        // Written for every drawing in passes 1 & 2 when MockValidations is on
+        private const string MockValidationsJson =
+            "{\n  \"projectType\": \"BuildingPermission\",\n  \"listOfLayerWiseFailedObjects\": []\n}";
+
         // Links mode: becomes the timestamped download folder once the drawings are downloaded
         private string _drawingsFolder;
         private readonly string _appParamsCsvPath;
@@ -187,31 +191,47 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             string tempPreScrutiny = Path.Combine(batchFolder, "_tmp_pre_scrutiny");
             string tempScrutiny = Path.Combine(batchFolder, "_tmp_scrutiny");
 
+            bool mock = _settings.MockValidations;
+
             // Phase 4 — Drawing File Validations pass
-            _log($"⚙️  Pass 1/3: Drawing File Validations ({DrawingFileValidationsCommand})...");
             var sw1 = System.Diagnostics.Stopwatch.StartNew();
-            await RunBatchPassAsync(
-                DrawingFileValidationsCommand,
-                tempDrawingValidations,
-                BuildCommonUtilsDllList(),
-                cancellationToken,
-                totalDrawings: drawings.Count,
-                generateJsonAlways: true);
+            if (mock)
+            {
+                _log("⚙️  Pass 1/3: Drawing File Validations — MOCKED (AutoCAD skipped, no failures JSON)");
+            }
+            else
+            {
+                _log($"⚙️  Pass 1/3: Drawing File Validations ({DrawingFileValidationsCommand})...");
+                await RunBatchPassAsync(
+                    DrawingFileValidationsCommand,
+                    tempDrawingValidations,
+                    BuildCommonUtilsDllList(),
+                    cancellationToken,
+                    totalDrawings: drawings.Count,
+                    generateJsonAlways: true);
+            }
             sw1.Stop();
             _log($"   ⏱️  Pass 1 time: {FormatElapsed(sw1.Elapsed)}");
 
             cancellationToken.ThrowIfCancellationRequested();
 
             // Phase 5 — Pre-Scrutiny Validations pass
-            _log($"⚙️  Pass 2/3: Pre-Scrutiny Validations ({PreScrutinyCommand})...");
             var sw2 = System.Diagnostics.Stopwatch.StartNew();
-            await RunBatchPassAsync(
-                PreScrutinyCommand,
-                tempPreScrutiny,
-                BuildCommonUtilsDllList(),
-                cancellationToken,
-                totalDrawings: drawings.Count,
-                generateJsonAlways: true);
+            if (mock)
+            {
+                _log("⚙️  Pass 2/3: Pre-Scrutiny Validations — MOCKED (AutoCAD skipped, no failures JSON)");
+            }
+            else
+            {
+                _log($"⚙️  Pass 2/3: Pre-Scrutiny Validations ({PreScrutinyCommand})...");
+                await RunBatchPassAsync(
+                    PreScrutinyCommand,
+                    tempPreScrutiny,
+                    BuildCommonUtilsDllList(),
+                    cancellationToken,
+                    totalDrawings: drawings.Count,
+                    generateJsonAlways: true);
+            }
             sw2.Stop();
             _log($"   ⏱️  Pass 2 time: {FormatElapsed(sw2.Elapsed)}");
 
@@ -267,8 +287,9 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 _log($"⚠️  {failedDownloads.Count} drawing(s) could not be downloaded and were skipped.");
             if (downloadElapsed.HasValue)
                 _log($"⏱️  Download                     : {FormatElapsed(downloadElapsed.Value)}");
-            _log($"⏱️  Pass 1 (Drawing Validations) : {FormatElapsed(sw1.Elapsed)}");
-            _log($"⏱️  Pass 2 (Pre-Scrutiny)        : {FormatElapsed(sw2.Elapsed)}");
+            string mockTag = mock ? " (mocked)" : "";
+            _log($"⏱️  Pass 1 (Drawing Validations) : {FormatElapsed(sw1.Elapsed)}{mockTag}");
+            _log($"⏱️  Pass 2 (Pre-Scrutiny)        : {FormatElapsed(sw2.Elapsed)}{mockTag}");
             _log($"⏱️  Pass 3 (Scrutiny Reports)    : {FormatElapsed(sw3.Elapsed)}");
             _log($"⏱️  Zip packaging                : {FormatElapsed(swZip.Elapsed)}");
             _log($"⏱️  Total                        : {FormatElapsed(totalTimer.Elapsed)}");
@@ -371,8 +392,9 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 }
 
                 // Each workload is stored as {workloadId}.zip inside the outer zip
-                AddJsonAsNestedZip(archiveDv, tempDrawingValidations, drawingName, workloadId, "drawingFileValidations.json");
-                AddJsonAsNestedZip(archivePs, tempPreScrutiny, drawingName, workloadId, "prescrutinyValidations.json");
+                string? mockJson = _settings.MockValidations ? MockValidationsJson : null;
+                AddJsonAsNestedZip(archiveDv, tempDrawingValidations, drawingName, workloadId, "drawingFileValidations.json", mockJson);
+                AddJsonAsNestedZip(archivePs, tempPreScrutiny, drawingName, workloadId, "prescrutinyValidations.json", mockJson);
                 AddJsonAsNestedZip(archiveSr, tempScrutiny, drawingName, workloadId, "reportMetrics.json");
 
                 succeeded++;
@@ -387,12 +409,21 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             string tempFolder,
             string drawingName,
             string workloadId,
-            string entryFileName)
+            string entryFileName,
+            string? overrideJson = null)
         {
-            string? jsonFile = FindOutputJson(tempFolder, drawingName);
-            string jsonContent = (jsonFile != null && File.Exists(jsonFile))
-                ? File.ReadAllText(jsonFile)
-                : $"{{\"drawingName\":\"{drawingName}\",\"status\":\"no_output_generated\"}}";
+            string jsonContent;
+            if (overrideJson != null)
+            {
+                jsonContent = overrideJson;
+            }
+            else
+            {
+                string? jsonFile = FindOutputJson(tempFolder, drawingName);
+                jsonContent = (jsonFile != null && File.Exists(jsonFile))
+                    ? File.ReadAllText(jsonFile)
+                    : $"{{\"drawingName\":\"{drawingName}\",\"status\":\"no_output_generated\"}}";
+            }
 
             // Create a {workloadId}.zip entry inside the outer zip
             var nestedEntry = outerArchive.CreateEntry($"{workloadId}.zip", CompressionLevel.NoCompression);

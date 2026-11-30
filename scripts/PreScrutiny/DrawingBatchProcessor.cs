@@ -224,6 +224,7 @@ namespace BatchProcessor.PreScrutiny
                         EndTime = DateTime.Now,
                         Success = false,
                         WasProcessed = false, // Not processed due to exception
+                        FailureReason = FailureReason.Exception,
                         ErrorMessage = $"Unhandled exception: {ex.Message}",
                         ExitCode = -1
                     };
@@ -266,9 +267,15 @@ namespace BatchProcessor.PreScrutiny
             // Check if UIPlugin.dll failed to load in any drawing
             bool uiPluginFailed = results.Any(r => r.UIPluginLoadFailed);
 
-            return new ProcessingSummary 
-            { 
+            var failedFileReasons = results
+                .Where(r => !r.Success && r.WasProcessed)
+                .GroupBy(r => r.DrawingPath)
+                .ToDictionary(g => g.Key, g => $"[{FailureLabel(g.First().FailureReason)}] {g.First().ErrorMessage}");
+
+            return new ProcessingSummary
+            {
                 FailedFiles = failedFiles,
+                FailedFileReasons = failedFileReasons,
                 NonProcessedFiles = nonProcessedFiles.Select(x => x.DrawingName).ToList(),
                 NonProcessedFilesWithErrors = nonProcessedFiles.ToDictionary(x => x.DrawingName, x => x.ErrorMessage ?? "Unknown error"),
                 UIPluginLoadFailed = uiPluginFailed
@@ -467,7 +474,8 @@ namespace BatchProcessor.PreScrutiny
                 bool uiPluginLoadFailed = false;
                 bool commandNotFound = false;
                 string commandNotFoundMessage = null;
-                
+                bool commandFinished = false;
+
                 process.OutputDataReceived += (sender, e) =>
                 {
                     if (!string.IsNullOrEmpty(e.Data))
@@ -475,7 +483,14 @@ namespace BatchProcessor.PreScrutiny
                         outputBuilder.AppendLine(e.Data);
                         
                         string data = e.Data.Trim();
-                        
+
+                        // Script prints this right after the main command returns - lets us tell
+                        // "crashed inside the command" apart from "command finished but wrote nothing"
+                        if (data.Contains("[Command execution completed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            commandFinished = true;
+                        }
+
                         // Check for command not found errors
                         if (data.Contains("Unknown command", StringComparison.OrdinalIgnoreCase) ||
                             data.Contains("Command not found", StringComparison.OrdinalIgnoreCase) ||
@@ -593,9 +608,8 @@ namespace BatchProcessor.PreScrutiny
                                 }
                                 Console.WriteLine($"  ⏱️  REASON: AutoCAD process exceeded {ProcessTimeoutMinutes}-minute timeout limit");
                                 Console.WriteLine($"  ⏱️  REASON: Process may be hung or taking too long to initialize");
-                                Console.WriteLine($"  ❌ RESULT: File marked as NON-PROCESSED (process killed before completion)");
-                                result.ErrorMessage = $"Process timed out after {ProcessTimeoutMinutes} minutes";
-                                result.WasProcessed = false; // Mark as not processed due to timeout
+                                Console.WriteLine($"  ❌ RESULT: File marked as FAILED - TIMED OUT (accoreconsole auto-killed)");
+                                result.TimedOut = true;
                             }
                         }
                         catch (Exception killEx)
@@ -779,6 +793,7 @@ namespace BatchProcessor.PreScrutiny
                     Console.WriteLine($"  ❌ RESULT: File marked as NON-PROCESSED (command execution never started)");
                     result.WasProcessed = false; // Not processed - command doesn't exist
                     result.Success = false;
+                    result.FailureReason = FailureReason.CommandNotFound;
                     result.ErrorMessage = $"Command not found: {commandNotFoundMessage ?? _mainCommand}";
                     result.EndTime = DateTime.Now;
                     result.Duration = result.EndTime - result.StartTime;
@@ -840,16 +855,25 @@ namespace BatchProcessor.PreScrutiny
                         catch { /* Ignore directory access errors */ }
                     }
                     
-                    result.Success = outputFileExists;
-                    
-                    if (outputFileExists && foundOutputFile != null)
+                    // A killed process may have left a half-written file behind - never count that as success
+                    result.Success = outputFileExists && !result.TimedOut;
+
+                    if (result.Success)
                     {
                         Console.WriteLine($"  ✅ Output file created: {Path.GetFileName(foundOutputFile)}");
                     }
                     else
                     {
-                        Console.WriteLine($"  ❌ No output file created for {result.DrawingName}");
-                        result.ErrorMessage = "Output file was not created - report generation may have failed";
+                        ClassifyFailure(result, exitCode, commandFinished);
+                        if (outputFileExists)
+                        {
+                            Console.WriteLine($"  ⚠️  Output file exists but process was killed - it may be incomplete: {Path.GetFileName(foundOutputFile)}");
+                            result.ErrorMessage += " (partial output file left behind - may be incomplete)";
+                        }
+                        else
+                        {
+                            Console.WriteLine($"  ❌ No output file created for {result.DrawingName}");
+                        }
                     }
                 }
                 else
@@ -861,7 +885,16 @@ namespace BatchProcessor.PreScrutiny
                     
                     // Success logic: No JSON file = all validations passed (success)
                     // Failure logic: JSON file exists = validations failed
-                    result.Success = !jsonCreated;
+                    // A killed process never finished validating, so it can't count as "passed"
+                    result.Success = !jsonCreated && !result.TimedOut;
+                    if (result.TimedOut)
+                    {
+                        ClassifyFailure(result, exitCode, commandFinished);
+                    }
+                    else if (jsonCreated)
+                    {
+                        result.FailureReason = FailureReason.ValidationFailed;
+                    }
                 }
 
                 // Clean up temp script and parameter files
@@ -902,13 +935,28 @@ namespace BatchProcessor.PreScrutiny
                     if (isReportGenerationCommand)
                     {
                         // Failed: Output file not created (report generation failed)
-                        Console.WriteLine($"  ❌ FAILED: {result.DrawingName}");
+                        Console.WriteLine($"  ❌ FAILED [{FailureLabel(result.FailureReason)}]: {result.DrawingName}");
                         Console.WriteLine($"     Duration: {result.Duration.TotalSeconds:F1}s | Output file was not created");
-                        
+
                         if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
                         {
                             Console.WriteLine($"     Error: {result.ErrorMessage}");
                         }
+
+                        if (result.FailureReason == FailureReason.Crashed || result.FailureReason == FailureReason.NoOutput)
+                        {
+                            var tail = GetLastOutputLines(result.Output, 15);
+                            Console.WriteLine($"     Last {tail.Count} AutoCAD output line(s) before failure:");
+                            foreach (var line in tail)
+                            {
+                                Console.WriteLine($"       | {line}");
+                            }
+                        }
+                    }
+                    else if (result.TimedOut)
+                    {
+                        Console.WriteLine($"  ❌ FAILED [{FailureLabel(result.FailureReason)}]: {result.DrawingName}");
+                        Console.WriteLine($"     Duration: {result.Duration.TotalSeconds:F1}s | {result.ErrorMessage}");
                     }
                     else
                     {
@@ -942,6 +990,7 @@ namespace BatchProcessor.PreScrutiny
                 result.Success = false;
                 result.WasProcessed = wasProcessStarted; // Mark as processed if process was started
                 result.ErrorMessage = ex.Message;
+                result.FailureReason = FailureReason.Exception;
                 result.EndTime = DateTime.Now;
                 result.Duration = result.EndTime - result.StartTime;
                 
@@ -965,6 +1014,96 @@ namespace BatchProcessor.PreScrutiny
 
             return result;
         }
+
+        /// <summary>
+        /// Decide why a started AutoCAD process produced no (usable) output:
+        /// killed by our timeout, crashed (non-zero exit), or exited cleanly without writing a file.
+        /// </summary>
+        private static void ClassifyFailure(ProcessingResult result, int exitCode, bool commandFinished)
+        {
+            if (result.TimedOut)
+            {
+                result.FailureReason = FailureReason.TimedOut;
+                result.ErrorMessage = $"Timed out - accoreconsole auto-killed after {ProcessTimeoutMinutes} min" +
+                                      (commandFinished ? " (command had finished, hung while exiting)" : " (command still running)");
+            }
+            else if (exitCode != 0)
+            {
+                result.FailureReason = FailureReason.Crashed;
+                result.ErrorMessage = $"AutoCAD crashed - exit code {DescribeExitCode(exitCode)}" +
+                                      (commandFinished ? " (after command finished)" : " (during command)");
+            }
+            else if (!commandFinished)
+            {
+                result.FailureReason = FailureReason.Crashed;
+                result.ErrorMessage = "AutoCAD exited before the command finished (exit code 0, script did not complete)";
+            }
+            else
+            {
+                result.FailureReason = FailureReason.NoOutput;
+                result.ErrorMessage = "Command finished normally but wrote no output file (plugin skipped/failed internally - check plugin log)";
+            }
+
+            // Last thing AutoCAD/the plugin printed is usually the best hint at where it died
+            var tail = GetLastOutputLines(result.Output, 1);
+            if (tail.Count > 0)
+            {
+                result.ErrorMessage += $" | Last output: {tail[0]}";
+            }
+        }
+
+        /// <summary>Last N meaningful lines of captured AutoCAD output (prompts, blanks and loader noise removed).</summary>
+        private static List<string> GetLastOutputLines(string output, int count)
+        {
+            if (string.IsNullOrWhiteSpace(output)) return new List<string>();
+
+            return output
+                .Split('\n')
+                .Select(l => l.Replace("\0", "").Trim())
+                .Where(l => l.Length > 0 &&
+                            l != "Command:" &&
+                            !l.StartsWith("[Loading]") &&
+                            !l.StartsWith("Command: (princ") &&
+                            l != "Regenerating model." &&
+                            !l.StartsWith("Substituting [") &&
+                            !l.StartsWith("AcCoreConsole:") &&
+                            !l.StartsWith("Redirect stdout") &&
+                            !l.StartsWith("LogFilePath has been set") &&
+                            l != "CoreHeartBeat")
+                .TakeLast(count)
+                .ToList();
+        }
+
+        /// <summary>Format an exit code as hex with the common Windows crash name, if known.</summary>
+        private static string DescribeExitCode(int exitCode)
+        {
+            uint code = unchecked((uint)exitCode);
+            string name = code switch
+            {
+                0xC0000005 => "ACCESS_VIOLATION",
+                0xC00000FD => "STACK_OVERFLOW",
+                0xC0000409 => "STACK_BUFFER_OVERRUN / FAIL_FAST",
+                0xC0000374 => "HEAP_CORRUPTION",
+                0xC000001D => "ILLEGAL_INSTRUCTION",
+                0xC0000094 => "INTEGER_DIVIDE_BY_ZERO",
+                0xE0434352 => "UNHANDLED .NET EXCEPTION",
+                0x80000003 => "BREAKPOINT",
+                0xFFFFFFFF => "TERMINATED (-1)",
+                _ => null
+            };
+            return name == null ? $"{exitCode} (0x{code:X8})" : $"0x{code:X8} {name}";
+        }
+
+        public static string FailureLabel(FailureReason reason) => reason switch
+        {
+            FailureReason.TimedOut => "TIMEOUT - AUTO-KILLED",
+            FailureReason.Crashed => "CRASH",
+            FailureReason.NoOutput => "NO OUTPUT",
+            FailureReason.CommandNotFound => "COMMAND NOT FOUND",
+            FailureReason.ValidationFailed => "VALIDATION FAILED",
+            FailureReason.Exception => "EXCEPTION",
+            _ => "FAILED"
+        };
 
         /// <summary>
         /// Create temporary script file with multiple NETLOAD commands and parameter files
@@ -1070,7 +1209,7 @@ namespace BatchProcessor.PreScrutiny
             int totalFailed = failedValidation + nonProcessed;
 
             Console.WriteLine($"\n  ✅ Successful:        {successful}");
-            Console.WriteLine($"  ❌ Validation Failed: {failedValidation} (JSON created)");
+            Console.WriteLine($"  ❌ Failed:            {failedValidation} (AutoCAD ran - see reasons below)");
             Console.WriteLine($"  ⚠️  Non-Processed:     {nonProcessed} (errors before processing)");
             Console.WriteLine($"  📊 Total:             {results.Count}");
             Console.WriteLine($"  ⏱️  Duration:          {duration.TotalMinutes:F2} minutes");
@@ -1094,10 +1233,22 @@ namespace BatchProcessor.PreScrutiny
 
             if (failedValidation > 0)
             {
-                Console.WriteLine($"\n  Validation Failed Files (JSON created):");
-                foreach (var result in results.Where(r => !r.Success && r.WasProcessed))
+                var failed = results.Where(r => !r.Success && r.WasProcessed).ToList();
+
+                Console.WriteLine($"\n  Failed Files by reason:");
+                foreach (var group in failed.GroupBy(r => r.FailureReason).OrderBy(g => g.Key))
                 {
-                    Console.WriteLine($"    - {result.DrawingName}");
+                    Console.WriteLine($"    {FailureLabel(group.Key)}: {group.Count()}");
+                }
+
+                Console.WriteLine($"\n  Failed Files:");
+                foreach (var result in failed)
+                {
+                    Console.WriteLine($"    - {result.DrawingName} [{FailureLabel(result.FailureReason)}]");
+                    if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+                    {
+                        Console.WriteLine($"        {result.ErrorMessage}");
+                    }
                 }
             }
 
@@ -1229,10 +1380,25 @@ namespace BatchProcessor.PreScrutiny
         public string ErrorMessage { get; set; }
         public bool WasProcessed { get; set; } // True if AutoCAD process was started, false if error before processing
         public bool UIPluginLoadFailed { get; set; } // True if UIPlugin.dll failed to load
+        public bool TimedOut { get; set; } // True if accoreconsole was killed by our timeout
+        public FailureReason FailureReason { get; set; } = FailureReason.None;
+    }
+
+    /// <summary>Why a drawing did not produce a (usable) output file.</summary>
+    public enum FailureReason
+    {
+        None,
+        TimedOut,         // Killed by us after ProcessTimeoutMinutes
+        Crashed,          // accoreconsole exited with a non-zero code / died before the command finished
+        NoOutput,         // Command finished and AutoCAD exited cleanly, but no file was written
+        CommandNotFound,
+        ValidationFailed, // Validation commands: JSON created = failures found
+        Exception
     }
 
     public class ProcessingSummary
     {
+        public Dictionary<string, string> FailedFileReasons { get; set; } = new Dictionary<string, string>(); // Full file path -> "[LABEL] message"
         public List<string> FailedFiles { get; set; } = new List<string>(); // Processed but validation failed (has JSON) - stores full file paths
         public List<string> NonProcessedFiles { get; set; } = new List<string>(); // Not processed (errors before AutoCAD)
         public Dictionary<string, string> NonProcessedFilesWithErrors { get; set; } = new Dictionary<string, string>(); // File name -> error message

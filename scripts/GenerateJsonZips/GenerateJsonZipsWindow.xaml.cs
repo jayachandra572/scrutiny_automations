@@ -67,6 +67,7 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 if (!string.IsNullOrWhiteSpace(s.CrxDll)) TxtCrxDll.Text = s.CrxDll;
                 TxtMaxParallel.Text = s.MaxParallelProcesses.ToString();
                 ChkVerboseLogging.IsChecked = s.VerboseLogging;
+                ChkMockValidations.IsChecked = s.MockValidations;
             }
             catch (Exception ex)
             {
@@ -138,7 +139,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 CommonUtilsDll = TxtCommonUtilsDll.Text.Trim(),
                 CrxDll = TxtCrxDll.Text.Trim(),
                 MaxParallelProcesses = maxParallel > 0 ? maxParallel : 4,
-                VerboseLogging = ChkVerboseLogging.IsChecked == true
+                VerboseLogging = ChkVerboseLogging.IsChecked == true,
+                MockValidations = ChkMockValidations.IsChecked == true
             };
         }
 
@@ -172,7 +174,9 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 { error = "Workload Map CSV was provided but does not exist."; return false; }
             if (string.IsNullOrWhiteSpace(TxtAutoCADPath.Text) || !File.Exists(TxtAutoCADPath.Text.Trim()))
                 { error = "AutoCAD path is required and must exist."; return false; }
-            if (string.IsNullOrWhiteSpace(TxtCommonUtilsDll.Text) || !File.Exists(TxtCommonUtilsDll.Text.Trim()))
+            // CommonUtils DLL is only used by passes 1 & 2, which are skipped when mocking
+            if (ChkMockValidations.IsChecked != true &&
+                (string.IsNullOrWhiteSpace(TxtCommonUtilsDll.Text) || !File.Exists(TxtCommonUtilsDll.Text.Trim())))
                 { error = "CommonUtils DLL is required and must exist."; return false; }
             if (string.IsNullOrWhiteSpace(TxtCrxDll.Text) || !File.Exists(TxtCrxDll.Text.Trim()))
                 { error = "CRX DLL is required and must exist."; return false; }

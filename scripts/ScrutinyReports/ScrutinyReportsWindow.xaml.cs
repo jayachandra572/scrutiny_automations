@@ -648,7 +648,7 @@ namespace BatchProcessor.Scripts.ScrutinyReports
                         TxtExecutionTime.Visibility = Visibility.Visible;
                     }
 
-                    DisplayFailedFiles(summary.FailedFiles);
+                    DisplayFailedFiles(summary.FailedFiles, summary.FailedFileReasons);
                     DisplayNonProcessedFiles(summary.NonProcessedFiles, summary.NonProcessedFilesWithErrors);
 
                     int totalIssues = summary.FailedFiles.Count + summary.NonProcessedFiles.Count;
@@ -793,11 +793,11 @@ namespace BatchProcessor.Scripts.ScrutinyReports
 
         #region Failed Files Display
 
-        private void DisplayFailedFiles(List<string> failedFiles)
+        private void DisplayFailedFiles(List<string> failedFiles, Dictionary<string, string> failedFileReasons = null)
         {
             if (!Dispatcher.CheckAccess())
             {
-                Dispatcher.Invoke(() => DisplayFailedFiles(failedFiles));
+                Dispatcher.Invoke(() => DisplayFailedFiles(failedFiles, failedFileReasons));
                 return;
             }
 
@@ -824,9 +824,13 @@ namespace BatchProcessor.Scripts.ScrutinyReports
 
             foreach (var filePath in failedFiles)
             {
+                string reason = null;
+                failedFileReasons?.TryGetValue(filePath, out reason);
                 var fileBlock = new TextBlock
                 {
-                    Text = $"  ❌ {Path.GetFileName(filePath)}",
+                    Text = string.IsNullOrWhiteSpace(reason)
+                        ? $"  ❌ {Path.GetFileName(filePath)}"
+                        : $"  ❌ {Path.GetFileName(filePath)}\n      {reason}",
                     FontFamily = new System.Windows.Media.FontFamily("Consolas"),
                     FontSize = 11,
                     Margin = new Thickness(5, 2, 0, 2),
