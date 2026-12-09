@@ -34,6 +34,11 @@ namespace BatchProcessor.PreScrutiny
         /// </summary>
         public Dictionary<string, string> AdditionalEnvironmentVariables { get; } = new();
 
+        /// <summary>
+        /// Timestamped folder the last ProcessFolderAsync run wrote its output files to.
+        /// </summary>
+        public string LastBatchOutputFolder { get; private set; }
+
         public DrawingBatchProcessor(
             string accoreconsoleExePath,
             List<string> dllsToLoad,
@@ -123,6 +128,7 @@ namespace BatchProcessor.PreScrutiny
             string timestampedOutputFolder = Path.Combine(outputFolder, timestamp);
             Directory.CreateDirectory(timestampedOutputFolder);
             Console.WriteLine($"Created timestamped output folder: {timestampedOutputFolder}");
+            LastBatchOutputFolder = timestampedOutputFolder;
 
             // Validate DLLs exist
             ValidateDlls();

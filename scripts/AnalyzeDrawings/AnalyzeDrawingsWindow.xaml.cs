@@ -37,6 +37,9 @@ namespace BatchProcessor.Scripts.AnalyzeDrawings
         private readonly Dictionary<string, DateTime> _fileDownloadEndTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly List<FileExecutionRecord> _fileExecutionRecords = new List<FileExecutionRecord>();
 
+        // Folder the AutoCAD command wrote this run's per-drawing JSONs to (scanned for stage timings)
+        private string? _reportsFolder = null;
+
         private class FileExecutionRecord
         {
             public string FileName { get; set; } = "";
@@ -405,6 +408,7 @@ namespace BatchProcessor.Scripts.AnalyzeDrawings
             _completedFiles = 0;
             _totalFiles = 0;
             _processingStartTime = DateTime.Now;
+            _reportsFolder = null;
 
             // Download-only runs have no output folder - their timings go next to the downloads
             string executionTimesFolder = IsDownloadOnly ? TxtDownloadFolder.Text : TxtOutputFolder.Text;
@@ -482,15 +486,18 @@ namespace BatchProcessor.Scripts.AnalyzeDrawings
                     finally
                     {
                         Console.SetOut(originalOut);
+                        _reportsFolder = processor.LastBatchOutputFolder;
                     }
                 }
                 else
                 {
                     // Download from links, then process each file
+                    _reportsFolder = outputFolder;
                     await DownloadAndProcessAsync(linksFile, downloadFolder, outputFolder, commandName, dllsToLoad, maxParallel, verbose, cancellationToken);
                 }
 
                 await WriteExecutionTimesFileAsync(executionTimesFolder);
+                await WriteDrawingStageTimesFileAsync(executionTimesFolder);
 
                 if (_processingStartTime.HasValue)
                 {
@@ -520,6 +527,7 @@ namespace BatchProcessor.Scripts.AnalyzeDrawings
 
                 // Keep the timings of the files that finished before cancelling
                 await WriteExecutionTimesFileAsync(executionTimesFolder);
+                await WriteDrawingStageTimesFileAsync(executionTimesFolder);
             }
             catch (Exception ex)
             {
@@ -1222,6 +1230,84 @@ namespace BatchProcessor.Scripts.AnalyzeDrawings
             catch (Exception ex)
             {
                 LogMessage($"⚠️ Could not save execution times file: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Collects the per-stage timings (pre scrutiny, drawing file validation, scrutiny) that the
+        /// GenerateDrawingExecutionTimes command writes as one JSON per drawing, and saves them as a CSV
+        /// in the given folder. Does nothing when the run's command wrote no such JSONs.
+        /// </summary>
+        private async Task WriteDrawingStageTimesFileAsync(string folder)
+        {
+            if (string.IsNullOrWhiteSpace(_reportsFolder) || !Directory.Exists(_reportsFolder) ||
+                string.IsNullOrWhiteSpace(folder) || !_processingStartTime.HasValue)
+            {
+                return;
+            }
+
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var rows = new List<string>();
+
+            foreach (var jsonFile in Directory.GetFiles(_reportsFolder, "*.json", SearchOption.TopDirectoryOnly).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                // The links-mode output folder is shared across runs - only this run's files count
+                if (File.GetLastWriteTime(jsonFile) < _processingStartTime.Value)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(jsonFile));
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object ||
+                        !root.TryGetProperty("PreScrutinySeconds", out _) ||
+                        !root.TryGetProperty("ScrutinySeconds", out _))
+                    {
+                        continue;
+                    }
+
+                    string Seconds(string key) =>
+                        root.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number
+                            ? v.GetDouble().ToString("F1", inv)
+                            : "";
+
+                    string errors = root.TryGetProperty("Errors", out var e) && e.ValueKind == JsonValueKind.Array
+                        ? string.Join("; ", e.EnumerateArray().Select(x => x.GetString()))
+                        : "";
+
+                    rows.Add(string.Join(",",
+                        CsvField(Path.GetFileNameWithoutExtension(jsonFile) + ".dwg"),
+                        Seconds("PreScrutinySeconds"),
+                        Seconds("DrawingFileValidationSeconds"),
+                        Seconds("ScrutinySeconds"),
+                        CsvField(errors)));
+                }
+                catch (Exception ex)
+                {
+                    LogMessage($"⚠️ Could not read stage times from {Path.GetFileName(jsonFile)}: {ex.Message}");
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(folder);
+                string filePath = Path.Combine(folder, $"drawing_stage_times_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine("File Name,Pre Scrutiny (s),Drawing File Validation (s),Scrutiny (s),Errors");
+                rows.ForEach(r => sb.AppendLine(r));
+                await File.WriteAllTextAsync(filePath, sb.ToString());
+                LogMessage($"⏱️ Drawing stage times saved ({rows.Count} drawing(s)): {filePath}");
+            }
+            catch (Exception ex)
+            {
+                LogMessage($"⚠️ Could not save drawing stage times file: {ex.Message}");
             }
         }
 
