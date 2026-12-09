@@ -20,5 +20,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
         // Skip AutoCAD for Drawing File Validations + Pre-Scrutiny passes and
         // write a fixed "no failures" JSON for every drawing instead
         public bool MockValidations { get; set; }
+        // Turn SECURELOAD off around the NETLOADs so AutoCAD (2026+) loads the plugin DLLs
+        // from folders that are not in Trusted Locations; the previous value is restored right after
+        public bool DisableSecureLoad { get; set; } = true;
     }
 }

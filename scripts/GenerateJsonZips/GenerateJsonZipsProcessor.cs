@@ -202,13 +202,15 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             else
             {
                 _log($"⚙️  Pass 1/3: Drawing File Validations ({DrawingFileValidationsCommand})...");
-                await RunBatchPassAsync(
+                var summary1 = await RunBatchPassAsync(
                     DrawingFileValidationsCommand,
                     tempDrawingValidations,
                     BuildCommonUtilsDllList(),
                     cancellationToken,
                     totalDrawings: drawings.Count,
                     generateJsonAlways: true);
+                if (AbortOnEnvironmentFailure(summary1, DrawingFileValidationsCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
+                    return result;
             }
             sw1.Stop();
             _log($"   ⏱️  Pass 1 time: {FormatElapsed(sw1.Elapsed)}");
@@ -224,13 +226,15 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             else
             {
                 _log($"⚙️  Pass 2/3: Pre-Scrutiny Validations ({PreScrutinyCommand})...");
-                await RunBatchPassAsync(
+                var summary2 = await RunBatchPassAsync(
                     PreScrutinyCommand,
                     tempPreScrutiny,
                     BuildCommonUtilsDllList(),
                     cancellationToken,
                     totalDrawings: drawings.Count,
                     generateJsonAlways: true);
+                if (AbortOnEnvironmentFailure(summary2, PreScrutinyCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
+                    return result;
             }
             sw2.Stop();
             _log($"   ⏱️  Pass 2 time: {FormatElapsed(sw2.Elapsed)}");
@@ -240,12 +244,14 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             // Phase 6 — Scrutiny Reports pass
             _log($"⚙️  Pass 3/3: Scrutiny Reports Generation ({ScrutinyReportsCommand})...");
             var sw3 = System.Diagnostics.Stopwatch.StartNew();
-            await RunBatchPassAsync(
+            var summary3 = await RunBatchPassAsync(
                 ScrutinyReportsCommand,
                 tempScrutiny,
                 BuildCrxDllList(),
                 cancellationToken,
                 totalDrawings: drawings.Count);
+            if (AbortOnEnvironmentFailure(summary3, ScrutinyReportsCommand, BuildCrxDllList(), batchFolder, result, failedDownloads))
+                return result;
             sw3.Stop();
             _log($"   ⏱️  Pass 3 time: {FormatElapsed(sw3.Elapsed)}");
 
@@ -282,7 +288,18 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             result.Duration = totalTimer.Elapsed;
 
             _log($"");
-            _log($"✅ Done. {succeeded} drawing(s) packaged.");
+            int incomplete = skipped.Count - failedDownloads.Count;
+            if (incomplete > 0)
+            {
+                _log($"⚠️  Done. {succeeded}/{drawings.Count} drawing(s) packaged with real output; " +
+                     $"{incomplete} drawing(s) are missing output in one or more passes (placeholder JSON written):");
+                foreach (var name in skipped.Take(incomplete))
+                    _log($"   ❌ {name}");
+            }
+            else
+            {
+                _log($"✅ Done. {succeeded} drawing(s) packaged.");
+            }
             if (failedDownloads.Count > 0)
                 _log($"⚠️  {failedDownloads.Count} drawing(s) could not be downloaded and were skipped.");
             if (downloadElapsed.HasValue)
@@ -315,7 +332,7 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 .ToList();
         }
 
-        private async Task RunBatchPassAsync(string command, string tempOutputFolder, List<string> dlls, CancellationToken ct, int totalDrawings = 0, bool generateJsonAlways = false)
+        private async Task<ProcessingSummary> RunBatchPassAsync(string command, string tempOutputFolder, List<string> dlls, CancellationToken ct, int totalDrawings = 0, bool generateJsonAlways = false)
         {
             Directory.CreateDirectory(tempOutputFolder);
 
@@ -329,6 +346,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             if (generateJsonAlways)
                 processor.AdditionalEnvironmentVariables["GENERATE_JSON_ALWAYS"] = "true";
 
+            processor.DisableSecureLoadDuringNetload = _settings.DisableSecureLoad;
+
             processor.EnableCsvMapping(_appParamsCsvPath);
 
             var summary = await processor.ProcessFolderAsync(
@@ -337,11 +356,77 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 inputJsonPath: string.Empty,
                 cancellationToken: ct);
 
-            // FailedFiles = AutoCAD ran but validation failed — JSON was still generated
-            // NonProcessedFiles = AutoCAD never ran — no JSON generated
-            int noJson = summary.NonProcessedFiles?.Count ?? 0;
+            // NonProcessedFiles = AutoCAD never ran. FailedFileReasons = AutoCAD ran; "[VALIDATION FAILED]"
+            // just means a validation JSON was written (the expected outcome), any other label = no output.
+            string validationFailedTag = "[" + DrawingBatchProcessor.FailureLabel(FailureReason.ValidationFailed) + "]";
+            var realFailures = summary.FailedFileReasons
+                .Where(kv => !kv.Value.StartsWith(validationFailedTag))
+                .ToList();
+
+            int noJson = (summary.NonProcessedFiles?.Count ?? 0) + realFailures.Count;
             int jsonGenerated = totalDrawings - noJson;
             _log($"   → JSON generated: {jsonGenerated}/{totalDrawings}, Not generated: {noJson}");
+
+            // DrawingBatchProcessor reports reasons only on the console, which this window does not show
+            foreach (var kv in summary.NonProcessedFilesWithErrors)
+                _log($"   ❌ {kv.Key}: {kv.Value}");
+            foreach (var kv in realFailures)
+                _log($"   ❌ {Path.GetFileNameWithoutExtension(kv.Key)}: {kv.Value}");
+
+            return summary;
+        }
+
+        /// <summary>
+        /// When every drawing in a pass failed because the command never registered (unknown
+        /// command or a DLL AutoCAD would not load), the remaining passes would fail the same
+        /// way: stop and say why instead of packaging placeholders.
+        /// </summary>
+        private bool AbortOnEnvironmentFailure(
+            ProcessingSummary summary,
+            string command,
+            List<string> dlls,
+            string batchFolder,
+            GenerateJsonZipsResult result,
+            List<string> failedDownloads)
+        {
+            if (summary.TotalFiles == 0 || summary.EnvironmentFailures.Count < summary.TotalFiles)
+                return false;
+
+            string dllNames = string.Join(", ", ExtractDllNames(summary.DllLoadErrors, dlls));
+            string message =
+                $"AutoCAD could not load {dllNames} — command '{command}' was not found for any drawing. " +
+                "Check SECURELOAD / Trusted Locations in AutoCAD (Options → Files → Trusted Locations): " +
+                "add the folder(s) containing the DLL(s)" +
+                (_settings.DisableSecureLoad ? "." : ", or tick \"Set SECURELOAD 0 while loading the plugin DLLs\".");
+
+            _log("");
+            _log($"🛑 Stopping: {message}");
+            foreach (var line in summary.DllLoadErrors)
+                _log($"   AutoCAD: {line}");
+
+            DeleteTempFolder(batchFolder);
+
+            result.Success = false;
+            result.ErrorMessage = message;
+            result.SkippedDrawingNames = summary.EnvironmentFailures
+                .Select(kv => $"{kv.Key} ({kv.Value})")
+                .Concat(failedDownloads)
+                .ToList();
+            result.SkippedDrawings = result.SkippedDrawingNames.Count;
+            return true;
+        }
+
+        /// <summary>DLL file names from AutoCAD's "Unable to load ...dll assembly" lines; the configured DLLs if none are named.</summary>
+        private static List<string> ExtractDllNames(List<string> dllLoadErrors, List<string> configuredDlls)
+        {
+            var names = dllLoadErrors
+                .SelectMany(line => System.Text.RegularExpressions.Regex.Matches(line, @"[^\s""']+\.dll", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                .Select(m => Path.GetFileName(m.Value))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (names.Count == 0)
+                names = configuredDlls.Select(Path.GetFileName).Where(n => !string.IsNullOrEmpty(n)).Select(n => n!).ToList();
+            return names.Count > 0 ? names : new List<string> { "the plugin DLL" };
         }
 
         private List<string> BuildCommonUtilsDllList()
@@ -393,18 +478,32 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
 
                 // Each workload is stored as {workloadId}.zip inside the outer zip
                 string? mockJson = _settings.MockValidations ? MockValidationsJson : null;
-                AddJsonAsNestedZip(archiveDv, tempDrawingValidations, drawingName, workloadId, "drawingFileValidations.json", mockJson);
-                AddJsonAsNestedZip(archivePs, tempPreScrutiny, drawingName, workloadId, "prescrutinyValidations.json", mockJson);
-                AddJsonAsNestedZip(archiveSr, tempScrutiny, drawingName, workloadId, "reportMetrics.json");
+                var missingPasses = new List<string>();
+                if (!AddJsonAsNestedZip(archiveDv, tempDrawingValidations, drawingName, workloadId, "drawingFileValidations.json", mockJson))
+                    missingPasses.Add("drawing validations");
+                if (!AddJsonAsNestedZip(archivePs, tempPreScrutiny, drawingName, workloadId, "prescrutinyValidations.json", mockJson))
+                    missingPasses.Add("pre-scrutiny");
+                if (!AddJsonAsNestedZip(archiveSr, tempScrutiny, drawingName, workloadId, "reportMetrics.json"))
+                    missingPasses.Add("scrutiny report");
 
-                succeeded++;
-                _log($"   ✅ Packaged: {drawingName} → {workloadId}.zip");
+                if (missingPasses.Count == 0)
+                {
+                    succeeded++;
+                    _log($"   ✅ Packaged: {drawingName} → {workloadId}.zip");
+                }
+                else
+                {
+                    // A placeholder is still written so each inner zip keeps one entry per drawing
+                    skipped.Add($"{drawingName} (no output: {string.Join(", ", missingPasses)})");
+                    _log($"   ⚠️  Placeholder only: {drawingName} → {workloadId}.zip (no output: {string.Join(", ", missingPasses)})");
+                }
             }
 
             return (succeeded, skipped);
         }
 
-        private static void AddJsonAsNestedZip(
+        /// <returns>False when the pass produced no JSON for this drawing and a placeholder was written.</returns>
+        private static bool AddJsonAsNestedZip(
             ZipArchive outerArchive,
             string tempFolder,
             string drawingName,
@@ -413,6 +512,7 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             string? overrideJson = null)
         {
             string jsonContent;
+            bool hasOutput = true;
             if (overrideJson != null)
             {
                 jsonContent = overrideJson;
@@ -420,8 +520,9 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             else
             {
                 string? jsonFile = FindOutputJson(tempFolder, drawingName);
-                jsonContent = (jsonFile != null && File.Exists(jsonFile))
-                    ? File.ReadAllText(jsonFile)
+                hasOutput = jsonFile != null && File.Exists(jsonFile);
+                jsonContent = hasOutput
+                    ? File.ReadAllText(jsonFile!)
                     : $"{{\"drawingName\":\"{drawingName}\",\"status\":\"no_output_generated\"}}";
             }
 
@@ -430,8 +531,9 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             using var nestedStream = nestedEntry.Open();
             using var nestedArchive = new ZipArchive(nestedStream, ZipArchiveMode.Create, leaveOpen: true);
             var innerEntry = nestedArchive.CreateEntry(entryFileName, CompressionLevel.Optimal);
-            using var writer = new StreamWriter(innerEntry.Open());
-            writer.Write(jsonContent);
+            using (var writer = new StreamWriter(innerEntry.Open()))
+                writer.Write(jsonContent);
+            return hasOutput;
         }
 
         private static string? FindOutputJson(string tempFolder, string drawingName)

@@ -35,6 +35,13 @@ namespace BatchProcessor.PreScrutiny
         public Dictionary<string, string> AdditionalEnvironmentVariables { get; } = new();
 
         /// <summary>
+        /// Set SECURELOAD to 0 just before the NETLOADs and restore the previous value right after,
+        /// so DLLs in folders outside AutoCAD's Trusted Locations still load. SECURELOAD is saved in
+        /// the registry, so it is restored before the command runs to keep the window short.
+        /// </summary>
+        public bool DisableSecureLoadDuringNetload { get; set; }
+
+        /// <summary>
         /// Timestamped folder the last ProcessFolderAsync run wrote its output files to.
         /// </summary>
         public string LastBatchOutputFolder { get; private set; }
@@ -278,8 +285,18 @@ namespace BatchProcessor.PreScrutiny
                 .GroupBy(r => r.DrawingPath)
                 .ToDictionary(g => g.Key, g => $"[{FailureLabel(g.First().FailureReason)}] {g.First().ErrorMessage}");
 
+            // Drawings that failed because the command never registered (unknown command or
+            // a DLL AutoCAD would not load): an environment problem, not a drawing problem
+            var environmentFailures = results
+                .Where(IsEnvironmentFailure)
+                .GroupBy(r => r.DrawingName)
+                .ToDictionary(g => g.Key, g => g.First().ErrorMessage ?? FailureLabel(g.First().FailureReason));
+
             return new ProcessingSummary
             {
+                TotalFiles = results.Count,
+                EnvironmentFailures = environmentFailures,
+                DllLoadErrors = results.SelectMany(r => r.DllLoadErrors).Distinct().ToList(),
                 FailedFiles = failedFiles,
                 FailedFileReasons = failedFileReasons,
                 NonProcessedFiles = nonProcessedFiles.Select(x => x.DrawingName).ToList(),
@@ -488,7 +505,9 @@ namespace BatchProcessor.PreScrutiny
                     {
                         outputBuilder.AppendLine(e.Data);
                         
-                        string data = e.Data.Trim();
+                        // accoreconsole writes UTF-16 text, which arrives with a \0 between characters:
+                        // strip them or none of the Contains() checks below can ever match
+                        string data = e.Data.Replace("\0", "").Trim();
 
                         // Script prints this right after the main command returns - lets us tell
                         // "crashed inside the command" apart from "command finished but wrote nothing"
@@ -497,12 +516,13 @@ namespace BatchProcessor.PreScrutiny
                             commandFinished = true;
                         }
 
-                        // Check for command not found errors
-                        if (data.Contains("Unknown command", StringComparison.OrdinalIgnoreCase) ||
-                            data.Contains("Command not found", StringComparison.OrdinalIgnoreCase) ||
-                            (data.Contains("not recognized", StringComparison.OrdinalIgnoreCase) && 
-                             (data.Contains("command", StringComparison.OrdinalIgnoreCase) || 
-                              data.Contains(_mainCommand, StringComparison.OrdinalIgnoreCase))) ||
+                        // Check for command not found errors - only for OUR command: the script's own
+                        // _EXIT line always gives 'Unknown command "EXIT"' in accoreconsole (QUIT then exits)
+                        if (((data.Contains("Unknown command", StringComparison.OrdinalIgnoreCase) ||
+                              data.Contains("Command not found", StringComparison.OrdinalIgnoreCase)) &&
+                             data.Contains(_mainCommand, StringComparison.OrdinalIgnoreCase)) ||
+                            (data.Contains("not recognized", StringComparison.OrdinalIgnoreCase) &&
+                             data.Contains(_mainCommand, StringComparison.OrdinalIgnoreCase)) ||
                             (data.Contains("not found", StringComparison.OrdinalIgnoreCase) && 
                              data.Contains(_mainCommand, StringComparison.OrdinalIgnoreCase)))
                         {
@@ -787,7 +807,8 @@ namespace BatchProcessor.PreScrutiny
                 // Only mark as failed if we actually detected an error in the output
                 // (We can't verify success without LISP messages, but AutoCAD will show errors if NETLOAD fails)
                 result.UIPluginLoadFailed = uiPluginLoadFailed;
-                
+                result.DllLoadErrors = dllLoadErrors.Distinct().ToList();
+
                 // Check for command not found - mark as not processed
                 if (commandNotFound)
                 {
@@ -801,6 +822,9 @@ namespace BatchProcessor.PreScrutiny
                     result.Success = false;
                     result.FailureReason = FailureReason.CommandNotFound;
                     result.ErrorMessage = $"Command not found: {commandNotFoundMessage ?? _mainCommand}";
+                    // The usual cause is a DLL that AutoCAD refused to load: keep that line, it names the DLL
+                    if (result.DllLoadErrors.Count > 0)
+                        result.ErrorMessage += $" | DLL loading errors: {string.Join("; ", result.DllLoadErrors)}";
                     result.EndTime = DateTime.Now;
                     result.Duration = result.EndTime - result.StartTime;
                     Console.WriteLine();
@@ -892,8 +916,14 @@ namespace BatchProcessor.PreScrutiny
                     // Success logic: No JSON file = all validations passed (success)
                     // Failure logic: JSON file exists = validations failed
                     // A killed process never finished validating, so it can't count as "passed"
-                    result.Success = !jsonCreated && !result.TimedOut;
-                    if (result.TimedOut)
+                    // With GENERATE_JSON_ALWAYS the plugin writes a JSON even when everything passes,
+                    // so a missing JSON means the command never ran or died - not "all passed"
+                    bool jsonAlwaysExpected =
+                        AdditionalEnvironmentVariables.TryGetValue("GENERATE_JSON_ALWAYS", out var jsonAlways) &&
+                        string.Equals(jsonAlways, "true", StringComparison.OrdinalIgnoreCase);
+
+                    result.Success = !jsonCreated && !result.TimedOut && !jsonAlwaysExpected;
+                    if (result.TimedOut || (jsonAlwaysExpected && !jsonCreated))
                     {
                         ClassifyFailure(result, exitCode, commandFinished);
                     }
@@ -1056,6 +1086,12 @@ namespace BatchProcessor.PreScrutiny
             {
                 result.ErrorMessage += $" | Last output: {tail[0]}";
             }
+
+            // A DLL AutoCAD refused to load is the likeliest cause of everything above
+            if (result.DllLoadErrors.Count > 0)
+            {
+                result.ErrorMessage += $" | DLL loading errors: {string.Join("; ", result.DllLoadErrors)}";
+            }
         }
 
         /// <summary>Last N meaningful lines of captured AutoCAD output (prompts, blanks and loader noise removed).</summary>
@@ -1099,6 +1135,11 @@ namespace BatchProcessor.PreScrutiny
             };
             return name == null ? $"{exitCode} (0x{code:X8})" : $"0x{code:X8} {name}";
         }
+
+        public static bool IsEnvironmentFailure(ProcessingResult r) =>
+            !r.Success &&
+            (r.FailureReason == FailureReason.CommandNotFound ||
+             (r.DllLoadErrors.Count > 0 && r.FailureReason != FailureReason.ValidationFailed));
 
         public static string FailureLabel(FailureReason reason) => reason switch
         {
@@ -1145,6 +1186,12 @@ namespace BatchProcessor.PreScrutiny
 
             var scriptBuilder = new StringBuilder();
 
+            if (DisableSecureLoadDuringNetload)
+            {
+                scriptBuilder.AppendLine("(setq BATCH_OLD_SECURELOAD (getvar \"SECURELOAD\"))");
+                scriptBuilder.AppendLine("(setvar \"SECURELOAD\" 0)");
+            }
+
             // Load all DLLs in order (verification already done at start)
             foreach (var dllPath in _dllsToLoad)
             {
@@ -1157,10 +1204,18 @@ namespace BatchProcessor.PreScrutiny
                 // Use escaped path in NETLOAD command
                 scriptBuilder.AppendLine($"NETLOAD \"{escapedDllPath}\"");
             }
+
+            // DLLs are loaded now: put SECURELOAD back before anything else runs
+            if (DisableSecureLoadDuringNetload)
+            {
+                scriptBuilder.AppendLine("(if BATCH_OLD_SECURELOAD (setvar \"SECURELOAD\" BATCH_OLD_SECURELOAD))");
+            }
             
             // Small delay to ensure all DLLs are fully loaded and commands are registered
             scriptBuilder.AppendLine("(princ \"\\n[Loading] Waiting for DLLs to fully initialize...\\n\")");
-            scriptBuilder.AppendLine("(command \"_.DELAY\" \"500\" \"\")"); // 500ms delay with empty string to avoid waiting for input
+            // No trailing "": DELAY ends after its value, and an extra Enter at Command: repeats the
+            // last command (NETLOAD), which then swallows the next script lines as DLL paths
+            scriptBuilder.AppendLine("(command \"_.DELAY\" \"500\")");
 
             // Set LISP variables that the command can read (traditional AutoCAD method)
             scriptBuilder.AppendLine($"(setq BATCH_INPUT_JSON \"{inputJsonPath.Replace("\\", "\\\\")}\")");
@@ -1175,7 +1230,7 @@ namespace BatchProcessor.PreScrutiny
             // CRITICAL: Add explicit delay and force QUIT to ensure process exits
             // Even if command hangs, this ensures script continues
             scriptBuilder.AppendLine("(princ \"\\n[Command execution completed - preparing to exit...]\\n\")");
-            scriptBuilder.AppendLine("(command \"_.DELAY\" \"100\" \"\")"); // Small delay to ensure command fully completes
+            scriptBuilder.AppendLine("(command \"_.DELAY\" \"100\")"); // Small delay to ensure command fully completes (no trailing "", see above)
             
             // Force quit - try both QUIT and _EXIT (some accoreconsole versions prefer _EXIT)
             scriptBuilder.AppendLine("(princ \"\\n[Exiting AutoCAD...]\\n\")");
@@ -1387,6 +1442,7 @@ namespace BatchProcessor.PreScrutiny
         public bool WasProcessed { get; set; } // True if AutoCAD process was started, false if error before processing
         public bool UIPluginLoadFailed { get; set; } // True if UIPlugin.dll failed to load
         public bool TimedOut { get; set; } // True if accoreconsole was killed by our timeout
+        public List<string> DllLoadErrors { get; set; } = new List<string>(); // AutoCAD output lines reporting a failed NETLOAD
         public FailureReason FailureReason { get; set; } = FailureReason.None;
     }
 
@@ -1409,6 +1465,9 @@ namespace BatchProcessor.PreScrutiny
         public List<string> NonProcessedFiles { get; set; } = new List<string>(); // Not processed (errors before AutoCAD)
         public Dictionary<string, string> NonProcessedFilesWithErrors { get; set; } = new Dictionary<string, string>(); // File name -> error message
         public bool UIPluginLoadFailed { get; set; } // True if UIPlugin.dll failed to load in any drawing
+        public int TotalFiles { get; set; }
+        public Dictionary<string, string> EnvironmentFailures { get; set; } = new Dictionary<string, string>(); // Drawing name -> error, for unknown-command / DLL-load failures
+        public List<string> DllLoadErrors { get; set; } = new List<string>(); // Distinct NETLOAD error lines across all drawings
     }
 }
 

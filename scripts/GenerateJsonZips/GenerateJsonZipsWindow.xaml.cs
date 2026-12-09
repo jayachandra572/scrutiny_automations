@@ -68,6 +68,7 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 TxtMaxParallel.Text = s.MaxParallelProcesses.ToString();
                 ChkVerboseLogging.IsChecked = s.VerboseLogging;
                 ChkMockValidations.IsChecked = s.MockValidations;
+                ChkDisableSecureLoad.IsChecked = s.DisableSecureLoad;
             }
             catch (Exception ex)
             {
@@ -140,7 +141,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 CrxDll = TxtCrxDll.Text.Trim(),
                 MaxParallelProcesses = maxParallel > 0 ? maxParallel : 4,
                 VerboseLogging = ChkVerboseLogging.IsChecked == true,
-                MockValidations = ChkMockValidations.IsChecked == true
+                MockValidations = ChkMockValidations.IsChecked == true,
+                DisableSecureLoad = ChkDisableSecureLoad.IsChecked == true
             };
         }
 
@@ -308,7 +310,8 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
 
                 if (result.Success)
                 {
-                    SetStatus($"✅ Done — {result.SuccessfulDrawings}/{result.TotalDrawings} drawing(s) packaged in {elapsed:mm\\:ss}");
+                    string icon = result.SuccessfulDrawings == result.TotalDrawings ? "✅" : "⚠️";
+                    SetStatus($"{icon} Done — {result.SuccessfulDrawings}/{result.TotalDrawings} drawing(s) packaged with output in {elapsed:mm\\:ss}");
                     TxtExecutionTime.Text = $"Total time: {elapsed:mm\\:ss}";
                     TxtExecutionTime.Visibility = Visibility.Visible;
                 }

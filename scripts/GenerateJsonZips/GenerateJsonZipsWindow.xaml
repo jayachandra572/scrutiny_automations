@@ -134,6 +134,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="190"/>
@@ -171,6 +172,12 @@
                               Content="Mock Drawing File Validations &amp; Pre-Scrutiny (skip AutoCAD, no failures JSON)"
                               VerticalAlignment="Center" Margin="0,5,0,5"
                               ToolTip="Passes 1 and 2 are not run in AutoCAD. Every drawing gets {&quot;projectType&quot;: &quot;BuildingPermission&quot;, &quot;listOfLayerWiseFailedObjects&quot;: []}. Scrutiny Reports still runs."/>
+
+                    <!-- Row 6: SECURELOAD off while loading the plugin DLLs -->
+                    <CheckBox Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="3" x:Name="ChkDisableSecureLoad"
+                              Content="Set SECURELOAD 0 while loading the plugin DLLs (needed when their folders are not in Trusted Locations)"
+                              VerticalAlignment="Center" Margin="0,5,0,5"
+                              ToolTip="The generated script sets SECURELOAD to 0 before NETLOAD and restores the previous value right after, before the command runs."/>
                 </Grid>
             </GroupBox>
 
