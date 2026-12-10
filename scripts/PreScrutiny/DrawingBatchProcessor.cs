@@ -295,6 +295,9 @@ namespace BatchProcessor.PreScrutiny
             return new ProcessingSummary
             {
                 TotalFiles = results.Count,
+                DrawingDurations = results
+                    .GroupBy(r => r.DrawingName, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First().Duration, StringComparer.OrdinalIgnoreCase),
                 EnvironmentFailures = environmentFailures,
                 DllLoadErrors = results.SelectMany(r => r.DllLoadErrors).Distinct().ToList(),
                 FailedFiles = failedFiles,
@@ -1466,6 +1469,7 @@ namespace BatchProcessor.PreScrutiny
         public Dictionary<string, string> NonProcessedFilesWithErrors { get; set; } = new Dictionary<string, string>(); // File name -> error message
         public bool UIPluginLoadFailed { get; set; } // True if UIPlugin.dll failed to load in any drawing
         public int TotalFiles { get; set; }
+        public Dictionary<string, TimeSpan> DrawingDurations { get; set; } = new Dictionary<string, TimeSpan>(StringComparer.OrdinalIgnoreCase); // Drawing name (no extension) -> AutoCAD time for that drawing
         public Dictionary<string, string> EnvironmentFailures { get; set; } = new Dictionary<string, string>(); // Drawing name -> error, for unknown-command / DLL-load failures
         public List<string> DllLoadErrors { get; set; } = new List<string>(); // Distinct NETLOAD error lines across all drawings
     }

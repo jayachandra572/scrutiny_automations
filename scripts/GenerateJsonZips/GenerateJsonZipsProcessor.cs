@@ -36,6 +36,13 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
         private CsvParameterMapper? _appParamsMapper;
         private WorkloadMapCsvReader? _workloadReader;
 
+        // Per-drawing AutoCAD time of each pass (seconds as text; "mocked" or empty when the pass did not run).
+        // Key = drawing name without extension; value = [drawing file validations, pre scrutiny, scrutiny json].
+        private readonly Dictionary<string, string[]> _drawingTimes = new(StringComparer.OrdinalIgnoreCase);
+        private const int DrawingValidationsColumn = 0;
+        private const int PreScrutinyColumn = 1;
+        private const int ScrutinyColumn = 2;
+
         /// <param name="drawingsFolder">Local folder with the DWG files. Ignored when <paramref name="links"/> is given.</param>
         /// <param name="links">Drawing download links. When given, the drawings are downloaded
         /// into a timestamped subfolder of <paramref name="downloadFolder"/> before processing.</param>
@@ -182,137 +189,153 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
             }
             _log($"📂 Found {drawings.Count} drawing(s) to process.");
 
-            // Phase 3 — create temp working folder for this batch
-            string batchFolder = Path.Combine(_outputFolder, "_tmp_batch_" + batchTime.ToString("yyyyMMdd_HHmmss"));
-            Directory.CreateDirectory(batchFolder);
+            foreach (var dwg in drawings)
+                _drawingTimes[Path.GetFileNameWithoutExtension(dwg)] = new string[3];
 
-            // Temp sub-folders for each pass
-            string tempDrawingValidations = Path.Combine(batchFolder, "_tmp_drawing_validations");
-            string tempPreScrutiny = Path.Combine(batchFolder, "_tmp_pre_scrutiny");
-            string tempScrutiny = Path.Combine(batchFolder, "_tmp_scrutiny");
-
-            bool mock = _settings.MockValidations;
-
-            // Phase 4 — Drawing File Validations pass
-            var sw1 = System.Diagnostics.Stopwatch.StartNew();
-            if (mock)
+            try
             {
-                _log("⚙️  Pass 1/3: Drawing File Validations — MOCKED (AutoCAD skipped, no failures JSON)");
-            }
-            else
-            {
-                _log($"⚙️  Pass 1/3: Drawing File Validations ({DrawingFileValidationsCommand})...");
-                var summary1 = await RunBatchPassAsync(
-                    DrawingFileValidationsCommand,
+                // Phase 3 — create temp working folder for this batch
+                string batchFolder = Path.Combine(_outputFolder, "_tmp_batch_" + batchTime.ToString("yyyyMMdd_HHmmss"));
+                Directory.CreateDirectory(batchFolder);
+
+                // Temp sub-folders for each pass
+                string tempDrawingValidations = Path.Combine(batchFolder, "_tmp_drawing_validations");
+                string tempPreScrutiny = Path.Combine(batchFolder, "_tmp_pre_scrutiny");
+                string tempScrutiny = Path.Combine(batchFolder, "_tmp_scrutiny");
+
+                bool mock = _settings.MockValidations;
+
+                // Phase 4 — Drawing File Validations pass
+                var sw1 = System.Diagnostics.Stopwatch.StartNew();
+                if (mock)
+                {
+                    _log("⚙️  Pass 1/3: Drawing File Validations — MOCKED (AutoCAD skipped, no failures JSON)");
+                    MarkPassMocked(DrawingValidationsColumn);
+                }
+                else
+                {
+                    _log($"⚙️  Pass 1/3: Drawing File Validations ({DrawingFileValidationsCommand})...");
+                    var summary1 = await RunBatchPassAsync(
+                        DrawingFileValidationsCommand,
+                        tempDrawingValidations,
+                        BuildCommonUtilsDllList(),
+                        cancellationToken,
+                        totalDrawings: drawings.Count,
+                        generateJsonAlways: true);
+                    RecordPassTimes(summary1, DrawingValidationsColumn);
+                    if (AbortOnEnvironmentFailure(summary1, DrawingFileValidationsCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
+                        return result;
+                }
+                sw1.Stop();
+                _log($"   ⏱️  Pass 1 time: {FormatElapsed(sw1.Elapsed)}");
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Phase 5 — Pre-Scrutiny Validations pass
+                var sw2 = System.Diagnostics.Stopwatch.StartNew();
+                if (mock)
+                {
+                    _log("⚙️  Pass 2/3: Pre-Scrutiny Validations — MOCKED (AutoCAD skipped, no failures JSON)");
+                    MarkPassMocked(PreScrutinyColumn);
+                }
+                else
+                {
+                    _log($"⚙️  Pass 2/3: Pre-Scrutiny Validations ({PreScrutinyCommand})...");
+                    var summary2 = await RunBatchPassAsync(
+                        PreScrutinyCommand,
+                        tempPreScrutiny,
+                        BuildCommonUtilsDllList(),
+                        cancellationToken,
+                        totalDrawings: drawings.Count,
+                        generateJsonAlways: true);
+                    RecordPassTimes(summary2, PreScrutinyColumn);
+                    if (AbortOnEnvironmentFailure(summary2, PreScrutinyCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
+                        return result;
+                }
+                sw2.Stop();
+                _log($"   ⏱️  Pass 2 time: {FormatElapsed(sw2.Elapsed)}");
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Phase 6 — Scrutiny Reports pass
+                _log($"⚙️  Pass 3/3: Scrutiny Reports Generation ({ScrutinyReportsCommand})...");
+                var sw3 = System.Diagnostics.Stopwatch.StartNew();
+                var summary3 = await RunBatchPassAsync(
+                    ScrutinyReportsCommand,
+                    tempScrutiny,
+                    BuildCrxDllList(),
+                    cancellationToken,
+                    totalDrawings: drawings.Count);
+                RecordPassTimes(summary3, ScrutinyColumn);
+                if (AbortOnEnvironmentFailure(summary3, ScrutinyReportsCommand, BuildCrxDllList(), batchFolder, result, failedDownloads))
+                    return result;
+                sw3.Stop();
+                _log($"   ⏱️  Pass 3 time: {FormatElapsed(sw3.Elapsed)}");
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Phase 7 — Build the 3 inner zips
+                _log("📦 Building zip files...");
+                var swZip = System.Diagnostics.Stopwatch.StartNew();
+                var (succeeded, skipped) = BuildZips(
+                    batchFolder,
+                    drawings,
                     tempDrawingValidations,
-                    BuildCommonUtilsDllList(),
-                    cancellationToken,
-                    totalDrawings: drawings.Count,
-                    generateJsonAlways: true);
-                if (AbortOnEnvironmentFailure(summary1, DrawingFileValidationsCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
-                    return result;
-            }
-            sw1.Stop();
-            _log($"   ⏱️  Pass 1 time: {FormatElapsed(sw1.Elapsed)}");
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Phase 5 — Pre-Scrutiny Validations pass
-            var sw2 = System.Diagnostics.Stopwatch.StartNew();
-            if (mock)
-            {
-                _log("⚙️  Pass 2/3: Pre-Scrutiny Validations — MOCKED (AutoCAD skipped, no failures JSON)");
-            }
-            else
-            {
-                _log($"⚙️  Pass 2/3: Pre-Scrutiny Validations ({PreScrutinyCommand})...");
-                var summary2 = await RunBatchPassAsync(
-                    PreScrutinyCommand,
                     tempPreScrutiny,
-                    BuildCommonUtilsDllList(),
-                    cancellationToken,
-                    totalDrawings: drawings.Count,
-                    generateJsonAlways: true);
-                if (AbortOnEnvironmentFailure(summary2, PreScrutinyCommand, BuildCommonUtilsDllList(), batchFolder, result, failedDownloads))
-                    return result;
-            }
-            sw2.Stop();
-            _log($"   ⏱️  Pass 2 time: {FormatElapsed(sw2.Elapsed)}");
+                    tempScrutiny);
+                swZip.Stop();
+                _log($"   ⏱️  Zip build time: {FormatElapsed(swZip.Elapsed)}");
 
-            cancellationToken.ThrowIfCancellationRequested();
+                // Phase 8 — Wrap the 3 zips into one outer zip with a readable name
+                string outerZipName = $"JsonZips_{batchTime:dd-MMM-yyyy_HH-mm}.zip";
+                string outerZipPath = Path.Combine(_outputFolder, outerZipName);
+                _log($"📦 Creating outer zip: {outerZipName}...");
+                WrapInOuterZip(batchFolder, outerZipPath);
 
-            // Phase 6 — Scrutiny Reports pass
-            _log($"⚙️  Pass 3/3: Scrutiny Reports Generation ({ScrutinyReportsCommand})...");
-            var sw3 = System.Diagnostics.Stopwatch.StartNew();
-            var summary3 = await RunBatchPassAsync(
-                ScrutinyReportsCommand,
-                tempScrutiny,
-                BuildCrxDllList(),
-                cancellationToken,
-                totalDrawings: drawings.Count);
-            if (AbortOnEnvironmentFailure(summary3, ScrutinyReportsCommand, BuildCrxDllList(), batchFolder, result, failedDownloads))
+                // Cleanup temp batch folder
+                DeleteTempFolder(batchFolder);
+
+                totalTimer.Stop();
+                skipped.AddRange(failedDownloads);
+                result.SuccessfulDrawings = succeeded;
+                result.SkippedDrawings = skipped.Count;
+                result.SkippedDrawingNames = skipped;
+                result.OutputBatchFolder = _outputFolder;
+                result.Success = true;
+                result.Duration = totalTimer.Elapsed;
+
+                _log($"");
+                int incomplete = skipped.Count - failedDownloads.Count;
+                if (incomplete > 0)
+                {
+                    _log($"⚠️  Done. {succeeded}/{drawings.Count} drawing(s) packaged with real output; " +
+                         $"{incomplete} drawing(s) are missing output in one or more passes (placeholder JSON written):");
+                    foreach (var name in skipped.Take(incomplete))
+                        _log($"   ❌ {name}");
+                }
+                else
+                {
+                    _log($"✅ Done. {succeeded} drawing(s) packaged.");
+                }
+                if (failedDownloads.Count > 0)
+                    _log($"⚠️  {failedDownloads.Count} drawing(s) could not be downloaded and were skipped.");
+                if (downloadElapsed.HasValue)
+                    _log($"⏱️  Download                     : {FormatElapsed(downloadElapsed.Value)}");
+                string mockTag = mock ? " (mocked)" : "";
+                _log($"⏱️  Pass 1 (Drawing Validations) : {FormatElapsed(sw1.Elapsed)}{mockTag}");
+                _log($"⏱️  Pass 2 (Pre-Scrutiny)        : {FormatElapsed(sw2.Elapsed)}{mockTag}");
+                _log($"⏱️  Pass 3 (Scrutiny Reports)    : {FormatElapsed(sw3.Elapsed)}");
+                _log($"⏱️  Zip packaging                : {FormatElapsed(swZip.Elapsed)}");
+                _log($"⏱️  Total                        : {FormatElapsed(totalTimer.Elapsed)}");
+                _log($"📁 Output: {outerZipPath}");
+
                 return result;
-            sw3.Stop();
-            _log($"   ⏱️  Pass 3 time: {FormatElapsed(sw3.Elapsed)}");
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Phase 7 — Build the 3 inner zips
-            _log("📦 Building zip files...");
-            var swZip = System.Diagnostics.Stopwatch.StartNew();
-            var (succeeded, skipped) = BuildZips(
-                batchFolder,
-                drawings,
-                tempDrawingValidations,
-                tempPreScrutiny,
-                tempScrutiny);
-            swZip.Stop();
-            _log($"   ⏱️  Zip build time: {FormatElapsed(swZip.Elapsed)}");
-
-            // Phase 8 — Wrap the 3 zips into one outer zip with a readable name
-            string outerZipName = $"JsonZips_{batchTime:dd-MMM-yyyy_HH-mm}.zip";
-            string outerZipPath = Path.Combine(_outputFolder, outerZipName);
-            _log($"📦 Creating outer zip: {outerZipName}...");
-            WrapInOuterZip(batchFolder, outerZipPath);
-
-            // Cleanup temp batch folder
-            DeleteTempFolder(batchFolder);
-
-            totalTimer.Stop();
-            skipped.AddRange(failedDownloads);
-            result.SuccessfulDrawings = succeeded;
-            result.SkippedDrawings = skipped.Count;
-            result.SkippedDrawingNames = skipped;
-            result.OutputBatchFolder = _outputFolder;
-            result.Success = true;
-            result.Duration = totalTimer.Elapsed;
-
-            _log($"");
-            int incomplete = skipped.Count - failedDownloads.Count;
-            if (incomplete > 0)
-            {
-                _log($"⚠️  Done. {succeeded}/{drawings.Count} drawing(s) packaged with real output; " +
-                     $"{incomplete} drawing(s) are missing output in one or more passes (placeholder JSON written):");
-                foreach (var name in skipped.Take(incomplete))
-                    _log($"   ❌ {name}");
             }
-            else
+            finally
             {
-                _log($"✅ Done. {succeeded} drawing(s) packaged.");
+                // Also written when a pass aborts or the run is cancelled, with the passes that finished
+                await WriteDrawingTimesCsvAsync(batchTime);
             }
-            if (failedDownloads.Count > 0)
-                _log($"⚠️  {failedDownloads.Count} drawing(s) could not be downloaded and were skipped.");
-            if (downloadElapsed.HasValue)
-                _log($"⏱️  Download                     : {FormatElapsed(downloadElapsed.Value)}");
-            string mockTag = mock ? " (mocked)" : "";
-            _log($"⏱️  Pass 1 (Drawing Validations) : {FormatElapsed(sw1.Elapsed)}{mockTag}");
-            _log($"⏱️  Pass 2 (Pre-Scrutiny)        : {FormatElapsed(sw2.Elapsed)}{mockTag}");
-            _log($"⏱️  Pass 3 (Scrutiny Reports)    : {FormatElapsed(sw3.Elapsed)}");
-            _log($"⏱️  Zip packaging                : {FormatElapsed(swZip.Elapsed)}");
-            _log($"⏱️  Total                        : {FormatElapsed(totalTimer.Elapsed)}");
-            _log($"📁 Output: {outerZipPath}");
-
-            return result;
         }
 
         // ── Helpers ──────────────────────────────────────────────────────────
@@ -547,6 +570,59 @@ namespace BatchProcessor.Scripts.GenerateJsonZips
                 .Select(d => Path.Combine(d, drawingName + ".json"))
                 .FirstOrDefault(f => File.Exists(f));
         }
+
+        private void RecordPassTimes(ProcessingSummary summary, int column)
+        {
+            foreach (var kv in summary.DrawingDurations)
+            {
+                if (_drawingTimes.TryGetValue(kv.Key, out var times))
+                    times[column] = kv.Value.TotalSeconds.ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        private void MarkPassMocked(int column)
+        {
+            foreach (var times in _drawingTimes.Values)
+                times[column] = "mocked";
+        }
+
+        /// <summary>
+        /// Saves each drawing's AutoCAD time per pass as drawing_times_{batch}.csv in the output folder.
+        /// A cell is empty when that pass did not run for the drawing (run stopped or cancelled first).
+        /// </summary>
+        private async Task WriteDrawingTimesCsvAsync(DateTime batchTime)
+        {
+            if (_drawingTimes.Count == 0)
+                return;
+
+            try
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine("Drawing File Name,Drawing File Validations (s),Pre Scrutiny Validations (s),Scrutiny JSON (s)");
+                foreach (var kv in _drawingTimes.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine(string.Join(",",
+                        CsvField(kv.Key + ".dwg"),
+                        kv.Value[DrawingValidationsColumn] ?? "",
+                        kv.Value[PreScrutinyColumn] ?? "",
+                        kv.Value[ScrutinyColumn] ?? ""));
+                }
+
+                Directory.CreateDirectory(_outputFolder);
+                string filePath = Path.Combine(_outputFolder, $"drawing_times_{batchTime:yyyyMMdd_HHmmss}.csv");
+                await File.WriteAllTextAsync(filePath, sb.ToString());
+                _log($"⏱️  Drawing times CSV: {filePath}");
+            }
+            catch (Exception ex)
+            {
+                _log($"   ⚠️  Could not save drawing times CSV: {ex.Message}");
+            }
+        }
+
+        private static string CsvField(string value)
+            => value.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0
+                ? "\"" + value.Replace("\"", "\"\"") + "\""
+                : value;
 
         private static string FormatElapsed(TimeSpan t)
             => t.TotalHours >= 1
